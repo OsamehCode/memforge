@@ -1,7 +1,10 @@
-"""SQLite-backed persistent memory store with pure-Python TF-IDF recall.
+"""SQLite-backed persistent memory store with hybrid local recall.
 
-Everything here uses only the Python standard library. A memory database is a
-single local SQLite file (or ``:memory:``); no network call is ever made.
+Recall blends pure-Python TF-IDF (word unigrams + bigrams, Persian/Arabic
+orthographic normalization) with a pluggable embedding provider — by
+default a local, dependency-free hashing embedder. Everything uses only
+the Python standard library. A memory database is a single local SQLite
+file (or ``:memory:``); no network call is ever made by memforge itself.
 """
 
 from __future__ import annotations
@@ -16,19 +19,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
-# Small, conservative stopword list. Removing these keeps TF-IDF focused on
-# content-bearing terms without pretending to be a full NLP pipeline.
-STOPWORDS = frozenset(
-    """
-    a an the and or but if then else of at by for with about into through
-    after over between out against during without before under around among
-    is are was were be been being have has had do does did will would shall
-    should can could may might must i you he she it we they me him her us
-    them my your his its our their this that these those am as to in on
-    """.split()
-)
+from .embeddings import EmbeddingProvider, HashingEmbedder, cosine
+from .text import STOPWORDS, features, normalize_text, tokenize
 
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+__all__ = [
+    "CompactionResult",
+    "Memory",
+    "MemoryStore",
+    "STOPWORDS",
+    "SearchResult",
+    "extractive_summary",
+    "normalize_text",
+    "tokenize",
+]
+
 _SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]?")
 
 Summarizer = Callable[[Sequence[str]], str]
@@ -52,19 +56,6 @@ def _parse_dt(value: Union[str, datetime]) -> datetime:
         text = text[:-1] + "+00:00"
     parsed = datetime.fromisoformat(text)
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
-def tokenize(text: str) -> list[str]:
-    """Lowercase *text* into word tokens, dropping stopwords and 1-char tokens.
-
-    Unicode-aware, so non-English text tokenizes too (the stopword list is
-    English-only, which is a documented limitation).
-    """
-    return [
-        tok
-        for tok in _TOKEN_RE.findall(text.lower())
-        if len(tok) > 1 and tok not in STOPWORDS
-    ]
 
 
 def extractive_summary(texts: Sequence[str], max_sentences: int = 5) -> str:
@@ -189,6 +180,12 @@ class MemoryStore:
         importance_weight: Weight of the stored importance value.
         recency_weight: Weight of the recency-decay term.
         recency_half_life_days: Age at which the recency term halves.
+        embedder: Embedding provider for the hybrid half of relevance.
+            ``None`` (default) uses the local :class:`HashingEmbedder`;
+            pass ``False`` for pure TF-IDF, or your own provider (see
+            ``memforge.embeddings``) for true semantic recall.
+        hybrid_weight: Share of relevance from embedding cosine vs TF-IDF
+            (default 0.30, i.e. relevance = 0.70·tfidf + 0.30·embedding).
 
     Search score (weights are normalized to sum to 1)::
 
@@ -208,20 +205,36 @@ class MemoryStore:
         importance_weight: float = 0.20,
         recency_weight: float = 0.10,
         recency_half_life_days: float = 30.0,
+        embedder: Union[EmbeddingProvider, bool, None] = None,
+        hybrid_weight: float = 0.30,
     ) -> None:
         weights = (relevance_weight, importance_weight, recency_weight)
         if any(w < 0 for w in weights) or sum(weights) <= 0:
             raise ValueError("search weights must be non-negative and not all zero")
         if recency_half_life_days <= 0:
             raise ValueError("recency_half_life_days must be positive")
+        if not 0.0 <= hybrid_weight <= 1.0:
+            raise ValueError("hybrid_weight must be between 0 and 1")
+        if embedder is None:
+            self.embedder: Optional[EmbeddingProvider] = HashingEmbedder()
+        elif embedder is False:
+            self.embedder = None
+        elif hasattr(embedder, "embed"):
+            self.embedder = embedder  # type: ignore[assignment]
+        else:
+            raise TypeError("embedder must be None, False, or an EmbeddingProvider")
+        self.hybrid_weight = float(hybrid_weight) if self.embedder else 0.0
         total = sum(weights)
         self._weights = tuple(w / total for w in weights)
         self.recency_half_life_days = float(recency_half_life_days)
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(self.db_path, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
+        # Several agent processes may share one file (that is the point);
+        # wait for a writer instead of failing with "database is locked".
+        self._conn.execute("PRAGMA busy_timeout = 10000")
         if wal and self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
@@ -301,13 +314,31 @@ class MemoryStore:
         source: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
         created_at: Optional[Union[str, datetime]] = None,
+        dedupe: bool = False,
     ) -> Memory:
         """Store a new memory and return it (with its assigned ``id``).
 
         ``created_at`` is mainly for imports/tests that need a known age;
         normally it is set to the current UTC time.
+
+        With ``dedupe=True``, if a memory with the same normalized content
+        already exists it is reinforced instead of duplicated: importance
+        becomes the max of old/new, tags are unioned, the access is
+        recorded, and the existing record is returned. Agents re-learn the
+        same fact every session; dedupe keeps one copy that grows stronger.
         """
         self._validate(content, importance)
+        if dedupe:
+            existing = self._find_duplicate(content)
+            if existing is not None:
+                merged_tags = sorted(set(existing.tags) | set(self._normalize_tags(tags)))
+                updated = self.update(
+                    existing.id,
+                    tags=merged_tags,
+                    importance=max(existing.importance, float(importance)),
+                )
+                self._touch([updated], _utcnow())
+                return updated
         now = _parse_dt(created_at) if created_at is not None else _utcnow()
         stamp = _to_iso(now)
         cursor = self._conn.execute(
@@ -391,6 +422,23 @@ class MemoryStore:
         self._conn.commit()
         return cursor.rowcount > 0
 
+    def _find_duplicate(self, content: str) -> Optional[Memory]:
+        target = " ".join(normalize_text(content).split())
+        for memory in self._fetch_all():
+            if " ".join(normalize_text(memory.content).split()) == target:
+                return memory
+        return None
+
+    # Agent-facing aliases: the verbs agents actually use.
+    def remember(self, content: str, **kwargs: Any) -> Memory:
+        """Alias for :meth:`add` with ``dedupe=True`` by default."""
+        kwargs.setdefault("dedupe", True)
+        return self.add(content, **kwargs)
+
+    def forget(self, memory_id: int) -> bool:
+        """Alias for :meth:`delete`."""
+        return self.delete(memory_id)
+
     def list_recent(
         self,
         limit: int = 20,
@@ -428,14 +476,17 @@ class MemoryStore:
     ) -> list[SearchResult]:
         """Recall the *k* best memories for *query*.
 
-        Relevance is TF-IDF cosine similarity between the query and each
-        memory's content plus its tags (tag tokens count twice, so an exact
-        tag match is a strong signal). The final score blends relevance,
-        importance, and recency decay — see the class docstring.
+        Relevance is hybrid: TF-IDF cosine similarity (word unigrams +
+        bigrams over content plus tags, tag tokens counting twice) blended
+        with embedding cosine from the configured provider — by default the
+        local hashing embedder, which adds typo/morphology robustness. The
+        final score blends relevance, importance, and recency decay — see
+        the class docstring.
 
-        Memories with zero relevance are excluded when the query has usable
-        tokens, so importance alone never surfaces an unrelated memory. An
-        empty/stopword-only query ranks purely by importance + recency.
+        Memories with no lexical match and only weak embedding similarity
+        are excluded when the query has usable tokens, so importance alone
+        never surfaces an unrelated memory. An empty/stopword-only query
+        ranks purely by importance + recency.
 
         Returned memories are touched (access count/timestamp) unless
         ``touch=False``. ``now`` pins the clock, mainly for tests.
@@ -451,12 +502,15 @@ class MemoryStore:
 
         moment = _parse_dt(now) if now is not None else _utcnow()
         query_tokens = tokenize(query)
-        relevances = self._tfidf_relevance(query_tokens, memories)
+        tfidf_scores = self._tfidf_relevance(query_tokens, memories)
+        embedding_scores = self._embedding_relevance(query, memories)
         w_rel, w_imp, w_rec = self._weights
+        hw = self.hybrid_weight
 
         results: list[SearchResult] = []
-        for memory, relevance in zip(memories, relevances):
-            if query_tokens and relevance <= 0.0:
+        for memory, tfidf, embedding in zip(memories, tfidf_scores, embedding_scores):
+            relevance = (1.0 - hw) * tfidf + hw * max(0.0, embedding)
+            if query_tokens and tfidf <= 0.0 and embedding < 0.15:
                 continue
             age_days = max(
                 0.0, (moment - _parse_dt(memory.created_at)).total_seconds() / 86400
@@ -484,8 +538,9 @@ class MemoryStore:
             tag_tokens: list[str] = []
             for tag in memory.tags:
                 tag_tokens.extend(tokenize(tag))
-            # Tag tokens count twice: tags are deliberate labels.
-            doc_tokens.append(tokenize(memory.content) + tag_tokens * 2)
+            # Tag tokens count twice: tags are deliberate labels. Word
+            # bigrams add a phrase-match signal on top of unigrams.
+            doc_tokens.append(features(tokenize(memory.content)) + tag_tokens * 2)
 
         doc_freq: Counter[str] = Counter()
         for tokens in doc_tokens:
@@ -502,7 +557,7 @@ class MemoryStore:
                 for term, count in counts.items()
             }
 
-        query_vec = vector(query_tokens)
+        query_vec = vector(features(query_tokens))
         query_norm = math.sqrt(sum(v * v for v in query_vec.values()))
         relevances: list[float] = []
         for tokens in doc_tokens:
@@ -516,6 +571,24 @@ class MemoryStore:
             )
             relevances.append(dot / (query_norm * doc_norm))
         return relevances
+
+    def _embedding_relevance(
+        self, query: str, memories: Sequence[Memory]
+    ) -> list[float]:
+        """Embedding cosine of the query against each memory (0s if disabled)."""
+        if self.embedder is None or not query.strip():
+            return [0.0] * len(memories)
+        texts = [query] + [
+            memory.content + (" " + " ".join(memory.tags) if memory.tags else "")
+            for memory in memories
+        ]
+        vectors = self.embedder.embed(texts)
+        query_vec, doc_vecs = vectors[0], vectors[1:]
+        return [cosine(query_vec, vec) for vec in doc_vecs]
+
+    def recall(self, query: str, **kwargs: Any) -> list[SearchResult]:
+        """Alias for :meth:`search` — the verb agents actually use."""
+        return self.search(query, **kwargs)
 
     # -- compaction --------------------------------------------------------
     def compact(
@@ -725,6 +798,8 @@ class MemoryStore:
                 else 0.0
             ),
             "total_accesses": sum(m.access_count for m in memories),
+            "embedder": getattr(self.embedder, "name", None) if self.embedder else None,
+            "hybrid_weight": self.hybrid_weight,
             "oldest_created_at": min((m.created_at for m in active), default=None),
             "newest_created_at": max((m.created_at for m in active), default=None),
         }

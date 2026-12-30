@@ -3,35 +3,60 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "memforge"
-version = "0.1.0"
-description = "Persistent memory layer for AI agents: local SQLite storage, TF-IDF recall, extractive compaction. Stdlib only."
+# Distribution name: "memforge" is taken on PyPI by an unrelated project,
+# so the package publishes as "memforge-memory"; the import name and CLI
+# commands stay "memforge" / "memforge-mcp".
+name = "memforge-memory"
+version = "0.2.0"
+description = "Shared persistent memory for AI agents: local SQLite, hybrid TF-IDF + hashing-embedding recall, extractive compaction, and an MCP server for Claude Code / Cursor / Codex. Stdlib only, zero network."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Osameh Zabihizadeh" }]
-keywords = ["ai-agents", "memory", "sqlite", "tf-idf", "llm", "local-first"]
+keywords = [
+    "ai-agents",
+    "agent-memory",
+    "persistent-memory",
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "cursor",
+    "sqlite",
+    "tf-idf",
+    "llm",
+    "local-first",
+]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "build>=1.2", "twine>=5"]
 
 [project.scripts]
 memforge = "memforge.cli:main"
+memforge-mcp = "memforge.mcp:main"
 
 [project.urls]
 Homepage = "https://github.com/OsamehCode/memforge"
+Repository = "https://github.com/OsamehCode/memforge"
+Issues = "https://github.com/OsamehCode/memforge/issues"
+Changelog = "https://github.com/OsamehCode/memforge/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+memforge = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

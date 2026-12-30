@@ -122,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("path", help="JSON file produced by `export`")
 
     sub.add_parser("stats", help="show counts, tag histogram, and database size")
+    p_mcp = sub.add_parser(
+        "mcp", help="run the MCP server on stdio (shared memory for MCP clients)"
+    )
+    p_mcp.add_argument("--namespace", help="scope tools to ns:<namespace> memories")
     sub.add_parser("demo", help="run a synthetic in-memory demo (saves nothing)")
     return parser
 
@@ -131,6 +135,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "demo":
         return _demo()
+    if args.command == "mcp":
+        from .mcp import McpServer
+
+        store = MemoryStore(args.db, wal=True)
+        try:
+            return McpServer(store, namespace=args.namespace).serve(sys.stdin, sys.stdout)
+        finally:
+            store.close()
 
     store = MemoryStore(args.db, wal=args.wal)
     try:
